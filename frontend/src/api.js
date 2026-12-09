@@ -1,0 +1,96 @@
+// API client: base URL from VITE_API_URL (empty = same origin / dev proxy), bearer token, streaming and downloads.
+const BASE = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '')
+const TOKEN_KEY = 'if_token'
+
+export const session = {
+  get token() { try { return localStorage.getItem(TOKEN_KEY) } catch { return null } },
+  set(t) { try { localStorage.setItem(TOKEN_KEY, t) } catch { /* ignore */ } },
+  clear() { try { localStorage.removeItem(TOKEN_KEY) } catch { /* ignore */ } },
+}
+const headers = (extra = {}) => ({ ...(session.token ? { Authorization: `Bearer ${session.token}` } : {}), ...extra })
+
+// Whether the server is answering is learned from the requests people actually make (no background pinging):
+// a network failure or a 502/503/504 marks it down, and the next successful request marks it up again.
+let serverUp = true
+const signal = (up) => { if (up !== serverUp) { serverUp = up; window.dispatchEvent(new CustomEvent('if:server', { detail: up })) } }
+
+async function request(path, opts = {}) {
+  let res
+  try { res = await fetch(BASE + path, { ...opts, headers: headers(opts.headers) }) } catch { signal(false); throw new Error('Cannot reach the server. Check that it is running.') }
+  signal(![502, 503, 504].includes(res.status))
+  if (!res.ok) {
+    if (res.status === 401 && !path.startsWith('/api/auth/')) { session.clear(); window.dispatchEvent(new Event('if:unauthorized')) }
+    let msg = res.statusText
+    try { const j = await res.json(); msg = typeof j.detail === 'string' ? j.detail : JSON.stringify(j.detail || j) } catch { /* not json */ }
+    throw new Error(msg)
+  }
+  const type = res.headers.get('content-type') || ''
+  return type.includes('application/json') ? res.json() : res
+}
+const json = (method, body) => ({ method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body ?? {}) })
+const qs = (params = {}) => {
+  const p = Object.entries(params).filter(([, v]) => v !== undefined && v !== null && v !== '')
+  return p.length ? '?' + new URLSearchParams(p).toString() : ''
+}
+
+export const api = {
+  get: (path, params) => request(path + qs(params)),
+  post: (path, body) => request(path, json('POST', body)),
+  patch: (path, body) => request(path, json('PATCH', body)),
+  del: (path) => request(path, { method: 'DELETE' }),
+  postForm: (path, form, params) => request(path + qs(params), { method: 'POST', body: form }),
+  upload: (file) => { const f = new FormData(); f.append('file', file); return request('/api/datasets', { method: 'POST', body: f }) },
+}
+
+// Authenticated file download (links cannot carry the token, so fetch the bytes and save them).
+export async function download(path, filename) {
+  const res = await request(path)
+  const blob = await res.blob()
+  const cd = res.headers.get('content-disposition') || ''
+  const name = filename || (cd.match(/filename="?([^";]+)"?/) || [])[1] || 'download'
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url; a.download = name; document.body.appendChild(a); a.click(); a.remove()
+  setTimeout(() => URL.revokeObjectURL(url), 2000)
+}
+
+// Server-Sent Events over fetch, so the bearer token can be sent. Resumes from the last id after a drop. Returns close().
+export function stream(path, params, onEvent, onEnd) {  // returns close(); close.last() is the id of the last event seen
+  let closed = false, last = params?.after || 0, fails = 0
+  const ctrl = new AbortController()
+  const run = async () => {
+    while (!closed) {
+      try {
+        const res = await fetch(BASE + path + qs({ ...params, after: last }), { headers: headers({ Accept: 'text/event-stream' }), signal: ctrl.signal })
+        if (res.status === 401) { session.clear(); window.dispatchEvent(new Event('if:unauthorized')); return }
+        if (!res.ok || !res.body) throw new Error('stream failed')
+        fails = 0
+        const reader = res.body.getReader(), dec = new TextDecoder()
+        let buf = ''
+        for (;;) {
+          const { value, done } = await reader.read()
+          if (done) break
+          buf += dec.decode(value, { stream: true })
+          let i
+          while ((i = buf.indexOf('\n\n')) >= 0) {
+            const block = buf.slice(0, i); buf = buf.slice(i + 2)
+            if (block.startsWith(':')) continue
+            if (block.includes('event: end')) { closed = true; onEnd && onEnd(); return }
+            const line = block.split('\n').find((l) => l.startsWith('data:'))
+            if (line) { try { const d = JSON.parse(line.slice(5)); last = d.id ?? last; onEvent(d) } catch { /* ignore */ } }
+          }
+        }
+      } catch (e) { if (closed || e.name === 'AbortError') return }
+      if (!closed) { fails += 1; await new Promise((r) => setTimeout(r, Math.min(30000, 1500 * 2 ** Math.min(fails - 1, 5)))) }  // back off while the server is away
+    }
+  }
+  run()
+  const close = () => { closed = true; ctrl.abort() }
+  close.last = () => last
+  return close
+}
+
+export const fmt = (v, d = 3) => (v === null || v === undefined || Number.isNaN(v)) ? '–' : typeof v === 'number' ? (Math.abs(v) >= 1e5 || (Math.abs(v) < 1e-3 && v !== 0) ? v.toExponential(2) : Number(v.toFixed(d)).toString()) : String(v)
+export const pct = (v, d = 1) => (v === null || v === undefined) ? '–' : `${(v * 100).toFixed(d)}%`
+export const ago = (ts) => { if (!ts) return ''; const s = Math.max(0, Date.now() / 1000 - ts); if (s < 5) return 'just now'; if (s < 60) return `${Math.floor(s)}s ago`; if (s < 3600) return `${Math.floor(s / 60)}m ago`; if (s < 86400) return `${Math.floor(s / 3600)}h ago`; return `${Math.floor(s / 86400)}d ago` }
+export const clock = (ts) => new Date(ts * 1000).toLocaleTimeString([], { hour12: false })

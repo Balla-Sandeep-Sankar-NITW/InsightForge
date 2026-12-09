@@ -1,0 +1,25 @@
+// A small hand-drawn glyph set (24px grid, square caps, 1.75 stroke). Each entry is SVG path data.
+// Kept deliberately short: the interface leans on type and layout, and uses a glyph only where it speeds up reading.
+export const ICONS = {
+  arrow: 'M4 12h15M13 6l6 6-6 6',
+  back: 'M20 12H5M11 6l-6 6 6 6',
+  check: 'M4 12.5l5 5L20 6.5',
+  x: 'M5 5l14 14M19 5L5 19',
+  plus: 'M12 4v16M4 12h16',
+  down: 'M5 9l7 7 7-7',
+  up: 'M5 15l7-7 7 7',
+  download: 'M12 4v11M7 11l5 5 5-5M5 20h14',
+  upload: 'M12 16V5M7 9l5-5 5 5M5 20h14',
+  menu: 'M4 7h16M4 12h16M4 17h16',
+  list: 'M4 7h16M4 12h16M4 17h10',
+  search: 'M10.5 4a6.5 6.5 0 100 13 6.5 6.5 0 000-13zM15.5 15.5L20 20',
+  info: 'M12 3a9 9 0 100 18 9 9 0 000-18zM12 11v6M12 7.2v.1',
+  alert: 'M12 4l9.5 16h-19zM12 10v4.5M12 17.2v.1',
+  sun: 'M12 8a4 4 0 100 8 4 4 0 000-8zM12 2.5v2.5M12 19v2.5M2.5 12H5M19 12h2.5M5.2 5.2L7 7M17 17l1.8 1.8M5.2 18.8L7 17M17 7l1.8-1.8',
+  moon: 'M20 14.5A8.5 8.5 0 019.5 4 8.5 8.5 0 1020 14.5z',
+  copy: 'M9 9h11v11H9zM5 15V4h11',
+  expand: 'M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5',
+  eye: 'M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12zM12 9.5a2.5 2.5 0 100 5 2.5 2.5 0 000-5z',
+  eyeoff: 'M3 3l18 18M10 6a9 9 0 012-.5c6 0 9.5 6.5 9.5 6.5a16 16 0 01-3 3.7M6.2 7.6A15.7 15.7 0 002.5 12S6 18.5 12 18.5a9 9 0 003.8-.9',
+  command: 'M9 9h6v6H9zM9 9V6.5A2.5 2.5 0 106.5 9H9zM15 9V6.5A2.5 2.5 0 1117.5 9H15zM9 15v2.5A2.5 2.5 0 116.5 15H9zM15 15v2.5a2.5 2.5 0 102.5-2.5H15z',
+}
