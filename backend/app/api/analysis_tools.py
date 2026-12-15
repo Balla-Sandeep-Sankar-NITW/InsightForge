@@ -1,4 +1,6 @@
 """Analysis workbench: dimensionality reduction, statistics, feature selection, time series, anomalies, combining tables."""
+import json
+
 import pandas as pd
 from fastapi import APIRouter, Body, HTTPException
 
@@ -6,6 +8,7 @@ from ..agents.cleaning import apply_user_ops  # noqa: F401
 from ..ml import anomaly, reduction, selection, timeseries
 from ..services import datasets, events
 from ..tools import stats
+from ..utils import rcache
 from .analysis import after_new_version
 from .common import SafeRoute, need_dataset, need_version
 
@@ -28,6 +31,11 @@ def _run(fn, *a, **k):
         raise HTTPException(400, f"This analysis could not be completed with the chosen columns: {type(e).__name__}: {str(e)[:160]}")
 
 
+def _memo(name, vid, body, compute):
+    """Read-only analyses depend only on the (immutable) data version and the request, so repeating one returns the stored answer."""
+    return rcache.cached((name, vid, json.dumps(body, sort_keys=True, default=str)), compute)
+
+
 def _save(dataset_id, vid, out, kind, note, detail):
     ver = datasets.save_version(dataset_id, out, vid, kind, [{"type": kind, "status": "applied", "detail": detail}], note)
     events.emit(dataset_id, "cleaning", detail, kind="tool")
@@ -44,11 +52,15 @@ def reduction_methods(dataset_id: str):
 
 @router.post("/reduction/run")
 def reduction_run(dataset_id: str, body: dict = Body(...)):
-    vid, df = _df(dataset_id, body)
-    res = _run(reduction.run_reduction, df, body.get("features") or [c for c in df.columns], body.get("method", "pca"), int(body.get("n_components", 3)),
-               body.get("color") or None, body.get("target") or None, body.get("params") or {}, int(body.get("seed", 42)))
-    events.emit(dataset_id, "eda", f"Reduced {res['n_features']} columns with {res['label']}", kind="tool")
-    return res
+    vid = need_version(dataset_id, body.get("version"))
+
+    def compute():
+        df = datasets.load_version(dataset_id, vid)
+        res = _run(reduction.run_reduction, df, body.get("features") or [c for c in df.columns], body.get("method", "pca"), int(body.get("n_components", 3)),
+                   body.get("color") or None, body.get("target") or None, body.get("params") or {}, int(body.get("seed", 42)))
+        events.emit(dataset_id, "eda", f"Reduced {res['n_features']} columns with {res['label']}", kind="tool")
+        return res
+    return _memo("reduction", vid, body, compute)
 
 
 @router.post("/reduction/apply")
@@ -68,15 +80,13 @@ def stats_run(dataset_id: str, body: dict = Body(...)):
     for c in [body.get(k) for k in ("value", "group", "a", "b", "column", "target")] + list(body.get("features") or []):
         if c and c not in df.columns:
             raise HTTPException(400, f"Column '{c}' was not found.")
-    if kind == "compare":
-        return _run(stats.compare_groups, df, body.get("value"), body.get("group"), alpha)
-    if kind == "associate":
-        return _run(stats.associate, df, body.get("a"), body.get("b"), alpha)
-    if kind == "normality":
-        return _run(stats.normality, df, body.get("column"), alpha)
-    if kind == "regression":
-        return _run(stats.regression, df, body.get("target"), body.get("features") or [], alpha)
-    raise HTTPException(400, "Unknown test.")
+    runners = {"compare": lambda: _run(stats.compare_groups, df, body.get("value"), body.get("group"), alpha),
+               "associate": lambda: _run(stats.associate, df, body.get("a"), body.get("b"), alpha),
+               "normality": lambda: _run(stats.normality, df, body.get("column"), alpha),
+               "regression": lambda: _run(stats.regression, df, body.get("target"), body.get("features") or [], alpha)}
+    if kind not in runners:
+        raise HTTPException(400, "Unknown test.")
+    return _memo("stats", vid, body, runners[kind])
 
 
 # --------------------------------------------------------------------------------------- feature selection
@@ -86,7 +96,7 @@ def select_features(dataset_id: str, body: dict = Body(...)):
     target, task = body.get("target"), body.get("task", "classification")
     if not target or target not in df.columns:
         raise HTTPException(400, "Choose a target column.")
-    return _run(selection.select_features, df, target, task, body.get("features") or [c for c in df.columns if c != target], body.get("methods"))
+    return _memo("select", vid, body, lambda: _run(selection.select_features, df, target, task, body.get("features") or [c for c in df.columns if c != target], body.get("methods")))
 
 
 # --------------------------------------------------------------------------------------- time series
@@ -96,7 +106,7 @@ def timeseries_run(dataset_id: str, body: dict = Body(...)):
     for k in ("date", "value"):
         if body.get(k) not in df.columns:
             raise HTTPException(400, f"Choose the {k} column.")
-    return _run(timeseries.analyze, df, body["date"], body["value"], body.get("agg", "mean"), body.get("freq", "auto"), int(body.get("horizon", 12)))
+    return _memo("timeseries", vid, body, lambda: _run(timeseries.analyze, df, body["date"], body["value"], body.get("agg", "mean"), body.get("freq", "auto"), int(body.get("horizon", 12))))
 
 
 # --------------------------------------------------------------------------------------- anomalies
@@ -109,7 +119,7 @@ def anomaly_methods(dataset_id: str):
 @router.post("/anomalies")
 def anomalies_run(dataset_id: str, body: dict = Body(...)):
     vid, df = _df(dataset_id, body)
-    return _run(anomaly.detect, df, body.get("features") or list(df.columns), body.get("method", "isolation_forest"), float(body.get("contamination", 0.02)))
+    return _memo("anomalies", vid, body, lambda: _run(anomaly.detect, df, body.get("features") or list(df.columns), body.get("method", "isolation_forest"), float(body.get("contamination", 0.02))))
 
 
 @router.post("/anomalies/apply")

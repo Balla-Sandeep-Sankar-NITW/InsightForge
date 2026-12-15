@@ -1,6 +1,7 @@
 """Dataset storage with versioning. Every transformation creates a new immutable parquet version."""
 import io
 import json
+import os
 import shutil
 import threading
 from collections import OrderedDict
@@ -155,9 +156,15 @@ def get_version(version_id: str) -> dict | None:
     return v
 
 
+def _version_row(v: dict) -> dict:
+    v["operations"] = db.loads(v["operations"], [])
+    v["label"] = f"v{v['number']}"
+    return v
+
+
 def list_versions(dataset_id: str) -> list[dict]:
-    rows = db.query("SELECT id FROM versions WHERE dataset_id=? ORDER BY number", (dataset_id,))
-    return [get_version(r["id"]) for r in rows]
+    """One query for all versions (this used to be one query per version)."""
+    return [_version_row(v) for v in db.query("SELECT * FROM versions WHERE dataset_id=? ORDER BY number", (dataset_id,))]
 
 
 def get_dataset(dataset_id: str) -> dict | None:
@@ -172,8 +179,24 @@ def get_dataset(dataset_id: str) -> dict | None:
 
 
 def list_datasets(user_id: str | None = None) -> list[dict]:
-    rows = db.query("SELECT id FROM datasets WHERE user_id=? ORDER BY created_at DESC", (user_id,)) if user_id else db.query("SELECT id FROM datasets ORDER BY created_at DESC")
-    return [get_dataset(r["id"]) for r in rows]
+    """Three queries in total, however many datasets there are (this used to be three per dataset)."""
+    rows = db.query("SELECT * FROM datasets WHERE user_id=? ORDER BY created_at DESC", (user_id,)) if user_id else db.query("SELECT * FROM datasets ORDER BY created_at DESC")
+    if not rows:
+        return []
+    marks = ",".join("?" * len(rows))
+    current = {v["id"]: _version_row(v) for v in db.query(f"SELECT * FROM versions WHERE id IN ({marks})", tuple(r["current_version"] for r in rows if r["current_version"]) or ("",))} \
+        if any(r["current_version"] for r in rows) else {}
+    counts = {c["dataset_id"]: c["c"] for c in db.query(f"SELECT dataset_id, COUNT(*) AS c FROM versions WHERE dataset_id IN ({marks}) GROUP BY dataset_id", tuple(r["id"] for r in rows))}
+    for d in rows:
+        d["meta"] = db.loads(d["meta"], {})
+        d["current"] = current.get(d["current_version"])
+        d["version_count"] = counts.get(d["id"], 0)
+    return rows
+
+
+def count_datasets(user_id: str | None = None) -> int:
+    r = db.one("SELECT COUNT(*) AS c FROM datasets WHERE user_id=?", (user_id,)) if user_id else db.one("SELECT COUNT(*) AS c FROM datasets")
+    return int(r["c"]) if r else 0
 
 
 def delete_dataset(dataset_id: str) -> None:
@@ -198,9 +221,20 @@ def current_version_id(dataset_id: str) -> str:
     return d["current_version"]
 
 
-_CACHE: "OrderedDict[str, pd.DataFrame]" = OrderedDict()
+_CACHE: "OrderedDict[str, tuple[pd.DataFrame, int]]" = OrderedDict()
 _CACHE_LOCK = threading.Lock()
-CACHE_SIZE = 10
+CACHE_BYTES = int(float(os.environ.get("DF_CACHE_MB", "150")) * 1024 * 1024)  # a count limit alone could hold gigabytes on a small host
+
+
+def _cache_put(path: str, df: pd.DataFrame) -> None:
+    size = int(df.memory_usage(deep=True).sum())
+    if size > CACHE_BYTES:  # too big to keep alongside anything else: use it once, do not cache it
+        return
+    with _CACHE_LOCK:
+        _CACHE[path] = (df, size)
+        _CACHE.move_to_end(path)
+        while sum(sz for _, sz in _CACHE.values()) > CACHE_BYTES and len(_CACHE) > 1:
+            _CACHE.popitem(last=False)
 
 
 def load_version(dataset_id: str, version_id: str | None = None) -> pd.DataFrame:
@@ -210,15 +244,14 @@ def load_version(dataset_id: str, version_id: str | None = None) -> pd.DataFrame
     if not v or v["dataset_id"] != dataset_id:
         raise KeyError("Version not found")
     with _CACHE_LOCK:
-        df = _CACHE.get(v["path"])
-        if df is not None:
+        hit = _CACHE.get(v["path"])
+        if hit is not None:
             _CACHE.move_to_end(v["path"])
-    if df is None:
+    if hit is None:
         df = pd.read_parquet(v["path"])
-        with _CACHE_LOCK:
-            _CACHE[v["path"]] = df
-            while len(_CACHE) > CACHE_SIZE:
-                _CACHE.popitem(last=False)
+        _cache_put(v["path"], df)
+    else:
+        df = hit[0]
     return df.copy(deep=False)
 
 
@@ -289,10 +322,17 @@ def suggest_name(dataset_id: str, llm=None) -> dict:
     return {"suggestion": clean_name(base.title() if base.islower() else base), "source": "file"}
 
 
+_ORIG_COLS: dict[str, list[str]] = {}
+
+
 def original_columns(dataset_id: str) -> list[str]:
     import pyarrow.parquet as pq
     v = db.one("SELECT path FROM versions WHERE dataset_id=? ORDER BY number LIMIT 1", (dataset_id,))
-    return list(pq.read_schema(v["path"]).names) if v else []
+    if not v:
+        return []
+    if v["path"] not in _ORIG_COLS:
+        _ORIG_COLS[v["path"]] = list(pq.read_schema(v["path"]).names)
+    return list(_ORIG_COLS[v["path"]])
 
 
 def profile_for(dataset_id: str, df):

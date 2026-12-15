@@ -9,6 +9,7 @@ placeholders, which are turned into bound parameters, so values are never pasted
 """
 import re
 import threading
+from collections import OrderedDict
 import time
 import uuid
 
@@ -131,23 +132,82 @@ def _bind(sql: str, params: tuple):
     return text(out), {f"p{i}": v for i, v in enumerate(params)}
 
 
+# --------------------------------------------------------------------------- read cache
+# With a remote database every statement costs a network round trip (plus a connection check), and one page load used to need
+# dozens of them. Reads of the slow-changing tables below are therefore kept in memory. Correctness comes from invalidation:
+# every write made through this module bumps a "generation" counter for the tables it touched, and a cached read is only
+# reused while the generations it was read under are unchanged. The TTL is only a safety net (e.g. a second server instance).
+# Tables that change constantly or must be fresh (events, jobs, agent_status, chat, login_codes) are never cached.
+CACHED_TABLES = {"datasets", "versions", "sessions", "users", "artifacts", "models", "reports"}
+CACHE_TTL = 60.0
+CACHE_MAX = 3000
+_TOUCH = re.compile(r"\b(?:FROM|JOIN|INTO|UPDATE|TABLE)\s+(" + "|".join(TABLES) + r")\b", re.I)
+_gen: dict[str, int] = {t: 0 for t in TABLES}
+_rows: "OrderedDict[tuple, tuple[float, list[dict]]]" = OrderedDict()
+_cache_lock = threading.Lock()
+cache_stats = {"hits": 0, "misses": 0}
+
+
+def generation(*tables: str) -> tuple:
+    """Changes whenever any of these tables is written. Other caches (computed responses) use it as part of their key."""
+    return tuple(_gen[t] for t in tables)
+
+
+def bump(*tables: str) -> None:
+    with _cache_lock:
+        for t in tables:
+            _gen[t] = _gen.get(t, 0) + 1
+
+
+def clear_cache() -> None:
+    with _cache_lock:
+        _rows.clear()
+        for t in list(_gen):
+            _gen[t] += 1
+
+
 def execute(sql: str, params: tuple = ()) -> None:
     stmt, binds = _bind(sql, params)
     with engine().begin() as conn:
         conn.execute(stmt, binds)
+    bump(*{t.lower() for t in _TOUCH.findall(sql)})  # after the commit, so no reader can cache the old rows under the new generation
 
 
 def insert(table: str, values: dict) -> int:
     """Insert one row into a table with an auto-increment `id` and return that id (works on Postgres and SQLite)."""
     with engine().begin() as conn:
         res = conn.execute(sa_insert(metadata.tables[P + table]).values(**values))
-        return int(res.inserted_primary_key[0])
+        new_id_ = int(res.inserted_primary_key[0])
+    bump(table)
+    return new_id_
 
 
 def query(sql: str, params: tuple = ()) -> list[dict]:
+    tables = sorted({t.lower() for t in _TOUCH.findall(sql)})
+    key = None
+    if tables and set(tables) <= CACHED_TABLES and sql.lstrip()[:6].upper() == "SELECT":
+        try:
+            key = (sql, tuple(params), generation(*tables))  # generations are read BEFORE the query, so a racing write can only make this entry unused
+            hash(key)
+        except TypeError:
+            key = None
+    if key is not None:
+        with _cache_lock:
+            hit = _rows.get(key)
+            if hit and time.time() - hit[0] < CACHE_TTL:
+                _rows.move_to_end(key)
+                cache_stats["hits"] += 1
+                return [dict(r) for r in hit[1]]
     stmt, binds = _bind(sql, params)
     with engine().connect() as conn:
-        return [dict(r._mapping) for r in conn.execute(stmt, binds)]
+        rows = [dict(r._mapping) for r in conn.execute(stmt, binds)]
+    if key is not None:
+        with _cache_lock:
+            cache_stats["misses"] += 1
+            _rows[key] = (time.time(), [dict(r) for r in rows])
+            while len(_rows) > CACHE_MAX:
+                _rows.popitem(last=False)
+    return rows
 
 
 def one(sql: str, params: tuple = ()) -> dict | None:

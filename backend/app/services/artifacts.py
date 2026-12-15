@@ -43,3 +43,4 @@ def update(artifact_id: str, obj) -> None:
     row = db.one("SELECT * FROM artifacts WHERE id=?", (artifact_id,))
     if row:
         Path(row["path"]).write_text(db.dumps(obj), encoding="utf-8")
+        db.bump("artifacts")  # the file changed but no row did: cached reads and responses must still notice

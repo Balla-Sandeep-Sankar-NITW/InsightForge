@@ -9,6 +9,7 @@ from ..config import settings
 from starlette.concurrency import run_in_threadpool
 
 from ..services import artifacts, auth, datasets, events, samples
+from ..utils import rcache
 from .common import need_dataset, need_version, SafeRoute
 
 router = APIRouter(route_class=SafeRoute, prefix="/api/datasets", tags=["datasets"])
@@ -24,7 +25,7 @@ def sample_create(key: str):
     if key not in samples.SAMPLES:
         raise HTTPException(404, "Unknown sample")
     user = auth.current_user()
-    if len(datasets.list_datasets(user["id"])) >= settings.max_datasets_per_user:
+    if datasets.count_datasets(user["id"]) >= settings.max_datasets_per_user:
         raise HTTPException(400, "You have reached the dataset limit. Delete one first.")
     name, df = samples.make(key)
     ds = datasets.create_dataset(f"{name}.csv", df.to_csv(index=False).encode(), user["id"])
@@ -36,7 +37,7 @@ def sample_create(key: str):
 async def upload(file: UploadFile = File(...)):
     content = await file.read()
     user = auth.current_user()
-    if len(datasets.list_datasets(user["id"])) >= settings.max_datasets_per_user:
+    if datasets.count_datasets(user["id"]) >= settings.max_datasets_per_user:
         raise HTTPException(400, f"You have reached the limit of {settings.max_datasets_per_user} datasets. Delete one to upload another.")
     try:
         ds = await run_in_threadpool(datasets.create_dataset, file.filename or "dataset.csv", content, user["id"])
@@ -99,7 +100,7 @@ def _needs_cleaning_check(dataset_id: str, current_version: str) -> bool:
 @router.get("/{dataset_id}/preview")
 def preview(dataset_id: str, version: str | None = None, page: int = 1, size: int = 25):
     vid = need_version(dataset_id, version)
-    return {"version": datasets.get_version(vid), **datasets.preview(datasets.load_version(dataset_id, vid), page, size)}
+    return rcache.cached(("preview", vid, page, size), lambda: {"version": datasets.get_version(vid), **datasets.preview(datasets.load_version(dataset_id, vid), page, size)})
 
 
 @router.get("/{dataset_id}/compare")
@@ -136,11 +137,14 @@ def suggest_name(dataset_id: str):
 def column_values(dataset_id: str, column: str, version: str | None = None):
     """Distinct values of one column (with counts), used by the value-mapping editor."""
     vid = need_version(dataset_id, version)
-    df = datasets.load_version(dataset_id, vid)
-    if column not in df.columns:
-        raise HTTPException(404, f"Column '{column}' not found")
-    s = df[column]
-    vc = s.dropna().astype(str).value_counts()
-    return {"column": column, "unique": int(len(vc)), "missing": int(s.isna().sum()), "truncated": bool(len(vc) > 60),
-            "numeric": bool(str(s.dtype).startswith(("int", "float"))),
-            "values": [{"value": k, "count": int(v)} for k, v in vc.head(60).items()]}
+
+    def compute():
+        df = datasets.load_version(dataset_id, vid)
+        if column not in df.columns:
+            raise HTTPException(404, f"Column '{column}' not found")
+        s = df[column]
+        vc = s.dropna().astype(str).value_counts()
+        return {"column": column, "unique": int(len(vc)), "missing": int(s.isna().sum()), "truncated": bool(len(vc) > 60),
+                "numeric": bool(str(s.dtype).startswith(("int", "float"))),
+                "values": [{"value": k, "count": int(v)} for k, v in vc.head(60).items()]}
+    return rcache.cached(("values", vid, column), compute)

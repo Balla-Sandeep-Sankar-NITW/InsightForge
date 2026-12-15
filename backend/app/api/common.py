@@ -10,6 +10,7 @@ from starlette.concurrency import run_in_threadpool
 
 from fastapi import Request
 
+from .. import db
 from ..config import settings
 from ..services import auth, datasets
 from ..utils.jsonsafe import sanitize
@@ -73,13 +74,23 @@ def sse(fetch, is_done=None, interval: float = 0.6, heartbeat: float = 15.0, max
     Polls quickly while events are flowing and slows down (up to max_interval) when nothing happens, so an open but idle page costs the database little."""
     async def gen():
         last, idle, wait = 0, 0.0, interval
+        seen, quiet_for = None, 0.0
         first = await run_in_threadpool(fetch, None)  # allows the caller to set the starting cursor
         if isinstance(first, tuple):
             last = first[0]
         while True:
-            items = await run_in_threadpool(fetch, last)
-            if isinstance(items, tuple):
-                items = items[1]
+            # Every event is written by this server, so `generation` tells for free whether anything new can exist. While it has not moved,
+            # skip the database (an idle open tab then costs nothing and keeps a suspended Neon database asleep) and look again soon,
+            # so new events also show up faster. A real poll still happens every 20 s in case another server instance wrote one.
+            g = db.generation("events")
+            skipped = is_done is None and seen == g and quiet_for < 20.0
+            if skipped:
+                items = []
+            else:
+                items = await run_in_threadpool(fetch, last)
+                seen, quiet_for = g, 0.0
+                if isinstance(items, tuple):
+                    items = items[1]
             for it in items:
                 last = it["id"]
                 yield f"id: {it['id']}\ndata: {json.dumps(sanitize(it), allow_nan=False)}\n\n"
@@ -92,12 +103,14 @@ def sse(fetch, is_done=None, interval: float = 0.6, heartbeat: float = 15.0, max
                 yield "event: end\ndata: {}\n\n"
                 return
             quiet = not items
-            idle += wait
+            step = 0.4 if skipped else wait
+            idle += step
             if idle >= heartbeat:
                 yield ": keepalive\n\n"
                 idle = 0.0
-            await asyncio.sleep(wait)
-            if quiet:
+            await asyncio.sleep(step)
+            quiet_for += step
+            if quiet and not skipped:
                 wait = min(max_interval, wait * 1.35)
     return StreamingResponse(gen(), media_type="text/event-stream",
                              headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no", "Connection": "keep-alive"})

@@ -62,14 +62,52 @@ const qs = (params = {}) => {
   return p.length ? '?' + new URLSearchParams(p).toString() : ''
 }
 
-export const api = {
-  get: (path, params) => request(path + qs(params)),
-  post: (path, body) => request(path, json('POST', body)),
-  patch: (path, body) => request(path, json('PATCH', body)),
-  del: (path) => request(path, { method: 'DELETE' }),
-  postForm: (path, form, params) => request(path + qs(params), { method: 'POST', body: form }),
-  upload: (file) => { const f = new FormData(); f.append('file', file); return request('/api/datasets', { method: 'POST', body: f }) },
+// ---------------------------------------------------------------------------------------------------- client cache
+// Pages keep asking for the same things (the profile alone is read by four screens), and every request is a round trip to a server
+// that may be far away. Reads of data that only changes when something is done to the dataset are kept for a short while and
+// shared between callers; identical requests made at the same moment travel once. Anything that changes data (every POST / PATCH /
+// DELETE) empties the cache, as does `invalidate()`, which the workspace calls when an agent finishes. Errors are never cached.
+const CACHE_MS = 30000
+const CACHEABLE = [/^\/api\/datasets(\?|$)/, /^\/api\/datasets\/[^/?]+(\?|$)/, /\/(versions|profile|eda|eda\/charts|preview|columns\/values)(\?|$)/,
+  /\/analysis\/[a-z-]+\/methods(\?|$)/, /^\/api\/(system|training\/algorithms)(\?|$)/]
+const cache = new Map()
+const inflight = new Map()
+let generation = 0
+const copy = (v) => (typeof structuredClone === 'function' ? structuredClone(v) : JSON.parse(JSON.stringify(v)))  // callers may modify what they get
+
+export function invalidate() { generation += 1; cache.clear(); inflight.clear() }
+
+function cachedGet(url) {
+  if (!CACHEABLE.some((re) => re.test(url))) return request(url)
+  const key = `${session.token || ''}|${url}`
+  const hit = cache.get(key)
+  if (hit && Date.now() - hit.t < CACHE_MS) return Promise.resolve(copy(hit.data))
+  if (!inflight.has(key)) {
+    const gen = generation
+    const p = request(url).then((data) => {
+      if (gen === generation && data && typeof data === 'object' && !(data instanceof Response)) {
+        cache.set(key, { t: Date.now(), data })
+        if (cache.size > 80) cache.delete(cache.keys().next().value)
+      }
+      return data
+    }).finally(() => { if (inflight.get(key) === p) inflight.delete(key) })
+    inflight.set(key, p)
+  }
+  return inflight.get(key).then(copy)
 }
+
+const changing = (fn) => (...a) => { invalidate(); return fn(...a).finally(invalidate) }  // before: no stale read while it runs; after: nothing from before it survives
+
+export const api = {
+  get: (path, params) => cachedGet(path + qs(params)),
+  post: changing((path, body) => request(path, json('POST', body))),
+  patch: changing((path, body) => request(path, json('PATCH', body))),
+  del: changing((path) => request(path, { method: 'DELETE' })),
+  postForm: changing((path, form, params) => request(path + qs(params), { method: 'POST', body: form })),
+  upload: changing((file) => { const f = new FormData(); f.append('file', file); return request('/api/datasets', { method: 'POST', body: f }) }),
+}
+session.clear = ((orig) => function clear() { invalidate(); return orig.call(this) })(session.clear)  // signing out must not leave anyone's data behind
+session.set = ((orig) => function set(t) { invalidate(); return orig.call(this, t) })(session.set)
 
 // Authenticated file download (links cannot carry the token, so fetch the bytes and save them).
 export async function download(path, filename) {

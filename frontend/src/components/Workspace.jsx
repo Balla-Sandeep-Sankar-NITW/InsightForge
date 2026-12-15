@@ -1,6 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useMemo, useRef, useState } from 'react'
 import { Link, Outlet, useLocation, useNavigate, useParams } from 'react-router-dom'
-import { api, download, stream } from '../api'
+import { api, download, invalidate, stream } from '../api'
 import { STEPS, nextAction, stepStatuses } from '../lib/guide'
 import AgentPanel from './AgentPanel'
 import AskPanel from './AskPanel'
@@ -77,6 +77,7 @@ export default function Workspace() {
         const t = TOASTS.map((f) => f(ev)).find(Boolean)
         if (t && pathRef.current.split('/')[3] !== t.go) { const tid = Date.now() + Math.random(); setToasts((l) => [...l.slice(-2), { ...t, tid }]); setTimeout(() => setToasts((l) => l.filter((x) => x.tid !== tid)), 9000) }
         if (['completed', 'awaiting_approval', 'failed'].includes(ev.data.status)) {
+          invalidate()  // an agent just changed what the server holds: drop cached reads before the pages ask again
           setRevision((r) => r + 1); loadDataset(); loadCounts()
           api.get(`/api/datasets/${id}/monitor`).then((mm) => setState(mm.state || {})).catch(() => {})
         }
@@ -86,7 +87,7 @@ export default function Workspace() {
     const onVis = () => {
       if (dead) return
       if (document.hidden && !paused) { paused = true; last = close.last ? close.last() : last; close() }
-      else if (!document.hidden && paused) { paused = false; open(last); loadCounts(); loadDataset() }
+      else if (!document.hidden && paused) { paused = false; invalidate(); open(last); loadCounts(); loadDataset() }
     }
     document.addEventListener('visibilitychange', onVis)
     return () => { dead = true; close(); document.removeEventListener('visibilitychange', onVis) }

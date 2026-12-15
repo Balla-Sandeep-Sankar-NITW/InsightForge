@@ -1,4 +1,9 @@
+import json
+
 from fastapi import APIRouter, Body, HTTPException
+
+from .. import db
+from ..utils import rcache
 
 from ..agents.cleaning import apply_user_ops
 from ..agents.runner import run_async, run_sync
@@ -26,10 +31,13 @@ def run_pipeline(dataset_id: str, body: dict = Body(default={})):
 @router.get("/profile")
 def profile(dataset_id: str, version: str | None = None):
     vid = need_version(dataset_id, version)
-    aid, p = artifacts.latest(dataset_id, "profile", vid)
-    if not p:
-        p = datasets.profile_for(dataset_id, datasets.load_version(dataset_id, vid))
-    return {"version": datasets.get_version(vid), "profile": p, "ready": aid is not None}
+
+    def compute():
+        aid, p = artifacts.latest(dataset_id, "profile", vid)
+        if not p:
+            p = datasets.profile_for(dataset_id, datasets.load_version(dataset_id, vid))
+        return {"version": datasets.get_version(vid), "profile": p, "ready": aid is not None}
+    return rcache.cached(("profile", dataset_id, vid, db.generation("artifacts", "versions")), compute, ttl=db.CACHE_TTL)
 
 
 # ---------------------------------------------------------------------------------------- cleaning (human in the loop)
@@ -78,26 +86,26 @@ def cleaning_reject(dataset_id: str, body: dict = Body(...)):
 @router.get("/eda")
 def eda(dataset_id: str, version: str | None = None):
     vid = need_version(dataset_id, version)
-    _, e = artifacts.latest(dataset_id, "eda", vid)
-    return {"eda": e}
+    return rcache.cached(("eda", dataset_id, vid, db.generation("artifacts")), lambda: {"eda": artifacts.latest(dataset_id, "eda", vid)[1]}, ttl=db.CACHE_TTL)
 
 
 @router.get("/eda/charts")
 def eda_charts(dataset_id: str, version: str | None = None):
     vid = need_version(dataset_id, version)
-    _, c = artifacts.latest(dataset_id, "charts", vid)
-    return {"charts": c}
+    return rcache.cached(("charts", dataset_id, vid, db.generation("artifacts")), lambda: {"charts": artifacts.latest(dataset_id, "charts", vid)[1]}, ttl=db.CACHE_TTL)
 
 
 @router.post("/charts/build")
 def build_chart(dataset_id: str, body: dict = Body(...)):
     """Deterministic chart from explicit dropdown choices (no LLM)."""
     vid = need_version(dataset_id, body.get("version"))
-    df = datasets.load_version(dataset_id, vid)
-    try:
-        return chart_tools.build_chart(df, body.get("spec") or {})
-    except ValueError as e:
-        raise HTTPException(400, str(e))
+
+    def compute():
+        try:
+            return chart_tools.build_chart(datasets.load_version(dataset_id, vid), body.get("spec") or {})
+        except ValueError as e:
+            raise HTTPException(400, str(e))
+    return rcache.cached(("chart", vid, json.dumps(body.get("spec") or {}, sort_keys=True, default=str)), compute)
 
 
 @router.post("/chat")

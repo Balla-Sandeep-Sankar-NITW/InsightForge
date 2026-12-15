@@ -1,9 +1,11 @@
 from contextlib import asynccontextmanager
 
 import logging
+import threading
 
 from fastapi import Depends, FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import JSONResponse
 
 from . import db
@@ -15,6 +17,7 @@ from .config import settings
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     db.init_db()
+    threading.Thread(target=_warm_up, daemon=True).start()  # first real request should not pay for the database waking up
     try:
         db.recover_interrupted()
     except Exception:  # never stop the server from starting because of housekeeping
@@ -23,7 +26,26 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="InsightForge", version="1.0.0", default_response_class=SafeJSONResponse, lifespan=lifespan)
+# Added first = inner layer, so CORS headers are still applied to compressed responses. Chart payloads are large and very repetitive JSON,
+# which shrinks about 5 to 10 times; on a slow mobile link that is most of the page-load time. (Starlette leaves event streams uncompressed.)
+class _Gzip(GZipMiddleware):
+    """Never compress live event streams (older Starlette versions did not exclude them and would hold the events back)."""
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope["path"].endswith("/stream"):
+            return await self.app(scope, receive, send)
+        await super().__call__(scope, receive, send)
+
+
+app.add_middleware(_Gzip, minimum_size=1024, compresslevel=5)
 app.add_middleware(CORSMiddleware, allow_origins=settings.cors_list, allow_methods=["*"], allow_headers=["*"])
+
+
+def _warm_up() -> None:
+    try:
+        db.one("SELECT COUNT(*) AS c FROM datasets")      # opens the first database connection (TLS, and Neon resuming if it was suspended)
+        import pandas, pyarrow.parquet, sklearn.ensemble  # noqa: F401  heavy libraries are imported now rather than during someone's first click
+    except Exception:
+        logging.getLogger("insightforge").debug("warm-up skipped", exc_info=True)
 
 
 def _cors(request: Request) -> dict:

@@ -929,3 +929,23 @@ An honest list of where the current design makes deliberate choices.
 - Free services sleep after about 15 minutes without traffic and need up to a minute to start. The app now waits and retries by itself.
   To avoid the sleep entirely, use a paid instance or ping `/api/health` every 10 minutes from an uptime monitor.
 - Keep `MAX_UPLOAD_MB` low on small instances; a 512 MB instance cannot hold a very large file in memory.
+
+
+## Performance and caching
+
+What is cached, and why it is safe:
+
+| Layer | What | Kept for | Cleared when |
+|---|---|---|---|
+| Database reads (`db.py`) | datasets, versions, sessions, users, artifacts, models, reports | up to 60 s | any write to those tables (generation counters) |
+| Loaded data frames | the parquet file of a version | until evicted (`DF_CACHE_MB`) | the version is deleted |
+| Computed responses (`utils/rcache.py`) | profile, EDA charts, previews, statistics, projections, anomaly runs | up to 30 min (60 s when it depends on database state) | the data version or request differs; database state changes |
+| Browser (`api.js`) | the same reads, shared between screens | 30 s | any change you make, an agent finishing, sign-out |
+
+Also: list endpoints use a fixed number of queries (they used to need one or three per dataset), JSON is gzip-compressed, event streams only
+touch the database when something was written, and the server warms its database connection and heavy libraries at start-up.
+
+The in-memory caches belong to one process, so run **one uvicorn worker** (the Dockerfile does). With several workers, invalidation would not
+reach the others and reads could be up to a minute old.
+
+`python benchmarks/page_load.py` measures the page-load calls against a simulated remote database (`RTT=0.08 python ...` for a slower one).
