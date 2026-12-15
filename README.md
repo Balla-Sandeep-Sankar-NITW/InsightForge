@@ -918,3 +918,14 @@ An honest list of where the current design makes deliberate choices.
 | **LLM is advisory** | Language-model output is used for wording and routing, not for computing results; with no model, explanations are templated rather than free-form. |
 | **Unverified-address risk is closed, not impossible to abuse** | Sign-up needs a working email address; rate limits slow abuse but a public deployment should still add its own network protections. |
 | **Terms are a template** | The built-in terms are a sensible starting point and should be reviewed for each deployment. |
+
+
+## Deploying on Render (read this)
+
+- **Attach a persistent disk** (mounted at `/data`) or move storage elsewhere. Render's free web services erase local files every time they
+  sleep or redeploy. The database (Neon) keeps the dataset list, but the data files, models and reports live in `DATA_DIR`, so without a
+  disk they vanish and old datasets cannot be opened (the app now says so clearly instead of failing).
+- Set `SECRET_KEY` explicitly. If it is empty the app derives one from `DATABASE_URL`, which keeps people signed in across restarts.
+- Free services sleep after about 15 minutes without traffic and need up to a minute to start. The app now waits and retries by itself.
+  To avoid the sleep entirely, use a paid instance or ping `/api/health` every 10 minutes from an uptime monitor.
+- Keep `MAX_UPLOAD_MB` low on small instances; a 512 MB instance cannot hold a very large file in memory.

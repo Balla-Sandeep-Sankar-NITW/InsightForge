@@ -6,7 +6,9 @@ from fastapi.responses import StreamingResponse
 from ..agents.runner import run_async
 from ..llm.client import get_llm
 from ..config import settings
-from ..services import auth, datasets, events, samples
+from starlette.concurrency import run_in_threadpool
+
+from ..services import artifacts, auth, datasets, events, samples
 from .common import need_dataset, need_version, SafeRoute
 
 router = APIRouter(route_class=SafeRoute, prefix="/api/datasets", tags=["datasets"])
@@ -37,7 +39,7 @@ async def upload(file: UploadFile = File(...)):
     if len(datasets.list_datasets(user["id"])) >= settings.max_datasets_per_user:
         raise HTTPException(400, f"You have reached the limit of {settings.max_datasets_per_user} datasets. Delete one to upload another.")
     try:
-        ds = datasets.create_dataset(file.filename or "dataset.csv", content, user["id"])
+        ds = await run_in_threadpool(datasets.create_dataset, file.filename or "dataset.csv", content, user["id"])
     except ValueError as e:
         raise HTTPException(400, str(e))
     except Exception as e:
@@ -77,9 +79,21 @@ def delete_version(dataset_id: str, version_id: str):
         ds = datasets.delete_version(dataset_id, version_id)
     except datasets.VersionError as e:
         raise HTTPException(409, str(e))
-    if ds["current_version"] != before:  # the current data changed, so re-check it
-        run_async(dataset_id, "refresh", {"version_id": ds["current_version"]})
+    if ds["current_version"] != before or _needs_cleaning_check(dataset_id, ds["current_version"]):
+        # The current data changed (or its cleaning plan was removed along with the deleted version), so look at it again.
+        # "analyze" includes the Cleaning Agent; "refresh" does not, which used to leave the Clean page saying "your data looks clean".
+        run_async(dataset_id, "analyze", {"version_id": ds["current_version"]})
     return ds
+
+
+def _needs_cleaning_check(dataset_id: str, current_version: str) -> bool:
+    """True when the dataset has no cleaning plan that still describes its current data."""
+    _, plan = artifacts.latest(dataset_id, "cleaning_plan")
+    if not plan:
+        return True
+    if plan.get("status") in ("pending", "superseded"):
+        return plan.get("version_id") != current_version or plan.get("status") == "superseded"
+    return False
 
 
 @router.get("/{dataset_id}/preview")

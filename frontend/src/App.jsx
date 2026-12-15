@@ -36,8 +36,8 @@ function ConnectionBanner() {
   useEffect(() => { const h = (e) => setDown(!e.detail); window.addEventListener('if:server', h); return () => window.removeEventListener('if:server', h) }, [])
   if (!down) return null
   return (
-    <div className="banner" role="alert">The server is not answering. If it was asleep it can take up to a minute to wake up.{' '}
-      <button className="btn sm" disabled={busy} onClick={async () => { setBusy(true); try { await api.get('/api/health') } catch { /* the banner stays */ } setBusy(false) }}>{busy ? 'Checking…' : 'Try again'}</button></div>)
+    <div className="banner" role="status">The server was asleep and is waking up. This can take up to a minute. Your page will load by itself as soon as it is ready.{' '}
+      <button className="btn sm" disabled={busy} onClick={async () => { setBusy(true); try { await api.get('/api/health') } catch { /* the banner stays */ } setBusy(false) }}>{busy ? 'Checking…' : 'Check now'}</button></div>)
 }
 
 export default function App() {

@@ -127,6 +127,7 @@ def chat_history(dataset_id: str):
 
 @router.delete("/chat")
 def chat_clear(dataset_id: str):
+    need_dataset(dataset_id)
     from .. import db
     db.execute("DELETE FROM chat WHERE dataset_id=?", (dataset_id,))
     return {"ok": True}

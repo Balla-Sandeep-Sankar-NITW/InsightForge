@@ -93,6 +93,9 @@ class Settings(BaseSettings):
     def secret(self) -> str:
         if self.secret_key:
             return self.secret_key
+        if self.database_url.strip():  # no persistent disk needed: derive a stable key from the database the app already depends on
+            import hashlib
+            return hashlib.sha256(("insightforge-secret:" + self.database_url.strip()).encode()).hexdigest()
         f = self.root / ".secret"
         if not f.exists():
             import secrets

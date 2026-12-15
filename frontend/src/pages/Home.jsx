@@ -13,7 +13,6 @@ export default function Home() {
   const [over, setOver] = useState(false)
   const [busy, setBusy] = useState(null)
   const [error, setError] = useState(null)
-  const [confirm, setConfirm] = useState(null)
   const [q, setQ] = useState('')
   const [sort, setSort] = useState('recent')
   const [pick, setPick] = useState('')
@@ -31,7 +30,8 @@ export default function Home() {
     try { const ds = await api.post(`/api/datasets/samples/${key}`); nav(`/d/${ds.id}/understand`) } catch (e) { setError(e) } finally { setBusy(null) }
   }
   async function remove(d) {
-    setConfirm(null); setError(null)
+    if (!window.confirm(`Delete "${d.name}" with all its versions, models and reports? This cannot be undone.`)) return
+    setError(null)
     try { await api.del(`/api/datasets/${d.id}`); list.reload() } catch (e) { setError(e) }
   }
   const all = useMemo(() => list.data || [], [list.data])
@@ -79,10 +79,8 @@ export default function Home() {
                 { key: 'ago', label: 'Added', render: (d) => <span className="muted">{ago(d.created_at)}</span> },
                 { key: 'x', label: '', render: (d) => (
                   <span className="row" style={{ justifyContent: 'flex-end' }} onClick={(e) => e.stopPropagation()}>
-                    {confirm === d.id ? <><Button size="sm" variant="danger solid" onClick={() => remove(d)}>Delete for good</Button><Button size="sm" onClick={() => setConfirm(null)}>Cancel</Button></>
-                      : <Button size="sm" variant="danger" onClick={() => setConfirm(d.id)} aria-label={`Delete ${d.name}`}>Delete</Button>}
+                    <Button size="sm" variant="danger" onClick={() => remove(d)} aria-label={`Delete ${d.name}`}>Delete</Button>
                   </span>) }]} /></div></>}
-          {confirm && <p className="small muted mt-s">This removes the dataset with all its versions, models and reports. It cannot be undone.</p>}
         </div>
 
         {(samples.data || []).length > 0 && <div className="section"><h2>Start from a sample</h2>

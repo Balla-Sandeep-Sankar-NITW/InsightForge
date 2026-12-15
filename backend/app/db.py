@@ -170,3 +170,15 @@ def now() -> float:
         t = time.time()
         _last = t if t > _last else _last + 1e-6
         return _last
+
+
+def recover_interrupted() -> None:
+    """Training jobs and agent runs live in threads of this process, so a restart (e.g. a host waking from sleep) ends them
+    silently. Mark them failed so nothing looks 'running' forever and the user can start them again."""
+    t = now()
+    execute("UPDATE jobs SET status='failed', error=?, message=?, finished_at=? WHERE status IN ('queued','running')",
+            ("Interrupted by a server restart.", "Interrupted by a server restart. Start it again.", t))
+    execute("UPDATE agent_status SET status='failed', message=?, updated_at=? WHERE (status='running' OR (status='waiting' AND message='Queued')) AND agent<>'supervisor'",
+            ("Interrupted by a server restart. Run it again.", t))
+    execute("UPDATE agent_status SET status='failed', message=?, updated_at=? WHERE status='running' AND agent='supervisor'",
+            ("Interrupted by a server restart.", t))

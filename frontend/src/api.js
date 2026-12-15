@@ -12,12 +12,41 @@ const headers = (extra = {}) => ({ ...(session.token ? { Authorization: `Bearer 
 // Whether the server is answering is learned from the requests people actually make (no background pinging):
 // a network failure or a 502/503/504 marks it down, and the next successful request marks it up again.
 let serverUp = true
-const signal = (up) => { if (up !== serverUp) { serverUp = up; window.dispatchEvent(new CustomEvent('if:server', { detail: up })) } }
+export const signal = (up) => { if (up !== serverUp) { serverUp = up; window.dispatchEvent(new CustomEvent('if:server', { detail: up })) } }
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms))
+
+// A sleeping host (Render's free tier, for example) takes up to a minute to start. While it does, requests fail with a network
+// error or a 502/503/504. One shared loop asks /api/health until the server answers, so every waiting request retries together.
+let waking = null
+function waitForServer() {
+  if (!waking) {
+    waking = (async () => {
+      for (let i = 0; i < 40; i += 1) {            // about 2 minutes
+        try { const r = await fetch(BASE + '/api/health', { cache: 'no-store' }); if (r.ok) { signal(true); return true } } catch { /* still starting */ }
+        await sleep(i < 5 ? 2000 : 4000)
+      }
+      return false
+    })().finally(() => { waking = null })
+  }
+  return waking
+}
 
 async function request(path, opts = {}) {
+  const method = (opts.method || 'GET').toUpperCase()
   let res
-  try { res = await fetch(BASE + path, { ...opts, headers: headers(opts.headers) }) } catch { signal(false); throw new Error('Cannot reach the server. Check that it is running.') }
-  signal(![502, 503, 504].includes(res.status))
+  for (let attempt = 0; ; attempt += 1) {
+    let failed = false
+    try { res = await fetch(BASE + path, { ...opts, headers: headers(opts.headers) }); failed = [502, 503, 504].includes(res.status) } catch { failed = true }
+    if (!failed) break
+    signal(false)
+    // Reading data is safe to repeat, so wait for the server and ask again. Changes (upload, delete, ...) are not repeated automatically.
+    if (method !== 'GET' || attempt >= 2 || !(await waitForServer())) {
+      if (method !== 'GET') waitForServer()  // start waking it anyway, so the next try works
+      throw new Error(method === 'GET' ? 'The server did not wake up in time. Please try again in a moment.' : 'The server was asleep and is starting now. Please try again in a few seconds.')
+    }
+  }
+  signal(true)
   if (!res.ok) {
     if (res.status === 401 && !path.startsWith('/api/auth/')) { session.clear(); window.dispatchEvent(new Event('if:unauthorized')) }
     let msg = res.statusText

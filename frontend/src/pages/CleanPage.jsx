@@ -82,11 +82,23 @@ export default function CleanPage() {
 
   if (plan.error) return <ErrorNote error={plan.error} />
   if (!plan.data) return <Loading />
-  if (!p) return (
-    <Page title="Clean your data" lead={['running', 'waiting'].includes(cleaning) || cleaning === 'not_started' ? 'The Cleaning Agent is inspecting your data for problems.' : 'The Cleaning Agent found nothing that needs fixing.'}>
-      {['running', 'waiting', 'not_started'].includes(cleaning) ? <div className="hero"><Spinner /> <span style={{ marginLeft: 8 }}>Looking for duplicates, empty values, odd types and outliers…</span></div> : <Notice kind="ok">Your data looks clean.</Notice>}
-      <Footer back={{ to: `/d/${id}/understand`, label: 'Understand' }} next={{ to: `/d/${id}/explore`, label: 'Explore my data' }} />
-    </Page>)
+  async function recheck() {
+    setBusy(true); setErr(null)
+    try { await api.post(`/api/datasets/${id}/pipeline/run`, { goal: 'analyze' }); setTimeout(() => { plan.reload(); bump(); reloadDataset() }, 800) } catch (e) { setErr(e) } finally { setBusy(false) }
+  }
+  if (!p) {
+    const working = ['running', 'waiting', 'not_started'].includes(cleaning)
+    return (
+      <Page title="Clean your data" lead={working ? 'The Cleaning Agent is inspecting your data for problems.' : cleaning === 'failed' ? 'The last check did not finish.' : 'The Cleaning Agent found nothing that needs fixing.'}>
+        {working
+          ? <div className="hero"><Spinner /> <span style={{ marginLeft: 8 }}>Looking for duplicates, empty values, odd types and outliers…</span></div>
+          : cleaning === 'failed' ? <Notice kind="bad">The check was interrupted (for example by a server restart). Run it again to see what needs fixing.</Notice>
+            : <Notice kind="ok">Your data looks clean.</Notice>}
+        {!working && <p className="mt-s"><Button disabled={busy} onClick={recheck}>{busy ? 'Checking…' : 'Check my data again'}</Button></p>}
+        {err && <ErrorNote error={err} />}
+        <Footer back={{ to: `/d/${id}/understand`, label: 'Understand' }} next={{ to: `/d/${id}/explore`, label: 'Explore my data' }} />
+      </Page>)
+  }
 
   if (p.status === 'superseded') return (
     <Page title="Clean your data" lead="You changed your columns, so the earlier suggestions no longer fit. The Cleaning Agent is preparing fresh ones.">
